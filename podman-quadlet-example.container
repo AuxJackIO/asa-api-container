@@ -1,0 +1,44 @@
+[Unit]
+Description=ARK ASA Server
+
+[Container]
+User=1000
+Group=1000
+UserNS=keep-id:uid=1000,gid=1000
+GroupAdd=keep-groups
+ContainerName=%p
+HostName=%p
+Image=asaserver:latest
+# Pin specific cpu cores for this container
+PodmanArgs=--cpuset-cpus=2,3,4 --cpus=3.0
+
+### Environemnt
+Environment=SERVER_MAP=TheIsland_WP
+Environment=SERVER_NAME=Developmental ASA Docker Server
+Environment=SERVER_PASSWORD=
+Environment=SERVER_ADMIN_PASSWORD=PleaseChangeMe10134
+# If your server is behind a proxy, you can override the ip registered into the server list for this server below.
+# if you dont know what that means just leave it blank.
+Environment=SERVER_PUBLIC_IP_OVERRIDE=
+# For the mods you need to find each mods curseforge ID(found on each mods page on the ASA Cruseforge Mod website).
+# Seperate each ID with a comma.
+Environment=SERVER_MODS=942024,1810602,935408
+
+### Mounts
+# The core server binaries can be shared by all ASA server containers on this machine:
+Volume=%h/containers/MOUNTS/asa/common/app/:/app/server:z
+Volume=%h/containers/MOUNTS/asa/common/steamcmd/:/app/steam:z
+# Each ASA Server container does need its own dedicated volume mount for the world/player save data:
+Volume=%h/containers/MOUNTS/asa/serverOne/saved:/app/server/ShooterGame/Saved:z
+
+### Ports
+# Always prefer host network mode rather than forwarding ports here as forwarding ports adds additional processing overhead:
+Network=host
+
+[Service]
+Restart=on-failure
+RestartSec=43200
+MemoryMax=12G
+
+[Install]
+WantedBy=default.target
