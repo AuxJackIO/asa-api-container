@@ -5,11 +5,16 @@ set -e
 PUID=${PUID:-1000}
 PGID=${PGID:-1000}
 
+# Folder location env vars, with default fallbacks if they arnt already set.
 APP_DIR=${APPDIR:-"/app"}
 STEAMCACHE_DIR=${STEAMCACHE_DIR:-"${APP_DIR}/steam"}
 SERVER_DIR=${SERVER_DIR:-"${APP_DIR}/server"}
 SERVER_BINARY_DIR=${SERVER_BINARY_DIR:-"${SERVER_DIR}/ShooterGame/Binaries/Win64"}
 SERVER_BINARY=${SERVER_BINARY:-"${SERVER_BINARY_DIR}/ArkAscendedServer.exe"}
+
+SERVER_LOGS_DIR=${SERVER_LOGS_DIR:-"${SERVER_DIR}/ShooterGame/Saved/Logs"}
+RCON_LOGS=${RCON_LOGS:-"${SERVER_LOGS_DIR}/ContainerRconCommands.log"}
+
 
 # The following block of vars should be changed by the server host
 # via docker env vars(or similar), and will propegate down to this script once set there.
@@ -24,9 +29,11 @@ SERVER_MODS=${SERVER_MODS:-""}
 SERVER_PUBLIC_IP_OVERRIDE=${SERVER_PUBLIC_IP_OVERRIDE:-""}
 
 
+
+
 LAUNCH_STRING=""
 ARGBUILD_SERVER_OPTIONS_EXTRAS=""
-# If "SERVER_ENABLE_BATTLEYE" variable is set to *anything*, leave BattlEye enabled
+
 if [ "$SERVER_ENABLE_BATTLEYE" = "true" ]; then
     ARGBUILD_SERVER_OPTIONS_EXTRAS=""
 else
@@ -48,54 +55,71 @@ ARGBUILD_SERVER_OPTIONS_EXTRAS="$ARGBUILD_SERVER_OPTIONS_EXTRAS -WinLiveMaxPlaye
 
 LAUNCH_STRING="$SERVER_MAP?RCONEnabled=true?RCONPort=$SERVER_RCON_PORT?ServerPassword=$SERVER_PASSWORD?SessionName=\"$SERVER_NAME\"?ServerAdminPassword=\"$SERVER_ADMIN_PASSWORD\""
 
-# groupmod -o -g "$PGID" warden 2>/dev/null >/dev/null
-# usermod -o -u "$PUID" -g "$PGID" warden 2>/dev/null >/dev/null
-
-# Get the current owner UID of the directory
-CURRENT_UID=$(stat -c '%u' "/app")
 GOSU_LAUNCH="gosu warden "
-
-# Check if PUID is set and doesn't match the current folder ownership
-if [ -n "$PUID" ] && [ "$CURRENT_UID" -ne "$PUID" ]; then
-    echo "Owner of /app folder is different ID than \$PUID ($CURRENT_UID vs $PUID). Fixing ownership via CHOWN..."
-    chown -R "$PUID" "/app"
+if [ "$(id -u)" -eq "${PUID}" ]; then
+    printf "Rootless envrionment detected.\n"
+    GOSU_LAUNCH=""
 fi
 
-if [ "$(id -u)" -eq "${PUID}" ]; then
-    echo "Rootless envrionment detected."
-    GOSU_LAUNCH=""
+if [ -n "$GOSU_LAUNCH" ]; then
+    groupmod -o -g "$PGID" warden || printf "Failed to modify group GID to PGID.\n"
+    usermod -o -u "$PUID" -g "$PGID" warden || printf "Failed to modify user UID to PUID.\n"
+
+    # Get the current owner UID of the directory
+    current_uid=$(stat -c '%u' "/app")
+
+    # Check if PUID is set and doesn't match the current folder ownership
+    if [ -n "$PUID" ] && [ "$current_uid" -ne "$PUID" ]; then
+        echo "Owner of /app folder is different ID than \$PUID ($current_uid vs $PUID). Fixing ownership via CHOWN..."
+        chown -R "$PUID" "/app"
+    fi
+
 fi
 
 server_pid=""
 
+trystop() {
+    if rcon -a localhost:$SERVER_RCON_PORT -p $SERVER_ADMIN_PASSWORD -T 5s saveworld | grep -q "World Saved"; then
+        printf "%(%Y-%m-%d %H:%M:%S)T Server world save confirmed via RCON.\n" -1 | tee -a ${RCON_LOGS}
+        sleep 2
+        rcon -a localhost:$SERVER_RCON_PORT -p $SERVER_ADMIN_PASSWORD -T 3s doexit
+        sleep 1
+        return 0
+    fi
+    return 1
+}
+
 cleanup() {
-    echo "Caught TERMINATE signal. Stopping server..."
-    { rcon -a localhost:$SERVER_RCON_PORT -p $SERVER_ADMIN_PASSWORD -T 6s doexit \
-    && echo "Safe server shutdown request sent via RCON!"; } \
-    || echo "Server failed to safely stop via RCON! Save file corruption is now very possible - fix this immediately!" && touch ${APP_DIR}/SERVER_STOPPED_UNSAFELY_WARNING_MARKER
-    # kill -TERM "$server_pid"
-    # exit 0
+    printf "Caught TERMINATE signal. Stopping server...\n"
+    if ! trystop; then
+        printf "%(%Y-%m-%d %H:%M:%S)T Server failed to safely stop via RCON! Save file corruption is now very possible - fix this immediately!" -1 | tee -a ${RCON_LOGS}
+    fi
 }
 trap 'cleanup' TERM
-cd ${APP_DIR}
 
-# echo "Fetching latest SteamCMD caches..."
-# HOME=${STEAMCACHE_DIR} ${GOSU_LAUNCH}steamcmd +@sSteamCmdForcePlatformType windows +quit 2>/dev/null >/dev/null
 
-echo "Updating game server files with SteamCMD..."
+cd $APP_DIR
+
+printf "Updating game server files with SteamCMD..."
 HOME=$STEAMCACHE_DIR ${GOSU_LAUNCH}steamcmd +@sSteamCmdForcePlatformType windows \
-    +force_install_dir ${SERVER_DIR} \
+    +force_install_dir $SERVER_DIR \
     +login anonymous \
     +app_update 2430930 validate \
     +quit
-echo "SteamCMD Finished."
+printf "SteamCMD Updates Finished..."
 
-cd $SERVER_BINARY_DIR/../
-echo "Launching Game Server Binary..."
-echo "Server Map: ${SERVER_MAP}"
-echo "Launch Opts=${LAUNCH_STRING}"
-echo "Arg Builder=${ARGBUILD_SERVER_OPTIONS_EXTRAS}"
-${GOSU_LAUNCH}xvfb-run -a wine $SERVER_BINARY $LAUNCH_STRING -oldconsole -mods=$SERVER_MODS $ARGBUILD_SERVER_OPTIONS_EXTRAS & server_pid=$!
+cd $SERVER_BINARY_DIR
+
+printf "
+Launching Game Server Binary...
+Current Time: %(%Y-%m-%d %H:%M:%S)T
+Server Map: %s
+Launch Opts: %s
+Arg Builder: %s
+" -1 "$SERVER_MAP" "$LAUNCH_STRING" "$ARGBUILD_SERVER_OPTIONS_EXTRAS"
+
+${GOSU_LAUNCH}xvfb-run -a wine $SERVER_BINARY $LAUNCH_STRING -oldconsole -mods=$SERVER_MODS $ARGBUILD_SERVER_OPTIONS_EXTRAS 2> >(awk '{ print strftime("[%Y-%m-%d %H:%M:%S]"), $0; fflush(); }' >> "$SERVER_LOGS_DIR/LatestServerLaunchErrors.log") & server_pid=$!
+printf "%(%Y-%m-%d %H:%M:%S)T Server started with PID '%s'.\n" -1 "$server_pid"
 
 wait "$server_pid"
-echo "Server process terminated."
+printf "%(%Y-%m-%d %H:%M:%S)T Server process exited." -1
